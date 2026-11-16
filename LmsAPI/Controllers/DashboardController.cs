@@ -1174,7 +1174,8 @@ namespace LMSAPI.Controllers
                     .Replace("{OrderId}", orderId ?? "-");
 
                 // Blind copies, purchase confirmation only. Configured in appsettings
-                // under PurchaseMail:Bcc; an empty or missing array sends no copies.
+                // at SmtpSettings:Bcc; an empty or missing array sends no copies.
+                // Only this call passes bcc - OTP and ticket mails do not.
                 var bcc = _configuration.GetSection("SmtpSettings:Bcc").Get<string[]>()
                           ?? Array.Empty<string>();
 
