@@ -940,6 +940,7 @@ namespace LMSAPI.Controllers
 
                         await SendPurchaseEmailAsync(ownerId, res.PackageId, order.OrderId, Convert.ToString(req.id), res.Amount);
                     }
+                    return Ok(new ApiResponse(true, "Payment verified successfully.", null, "200")); ;
                 }
                 else
                 {
