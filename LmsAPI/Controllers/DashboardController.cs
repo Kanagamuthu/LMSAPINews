@@ -935,15 +935,16 @@ namespace LMSAPI.Controllers
                 {
                     var getUserId = Convert.ToInt32(order.userId);
 
-                    
+
                     var getSubscription = await (from usm in _context.TblUserSubscribeMasters
                                                  join ah in _context.TblUserSubjectActivationHistories on usm.UserSubscribeMasterId equals ah.TusmId
-                                                 where usm.PackageId == order.PackageId && usm.UserId == order.userId && ah.SubjectExpiryDate != null && ah.SubjectExpiryDate.Value.Date >= DateTime.Now.Date orderby ah.SubjectExpiryDate descending
+                                                 where usm.PackageId == order.PackageId && usm.UserId == order.userId && ah.SubjectExpiryDate != null && ah.SubjectExpiryDate.Value.Date >= DateTime.Now.Date
+                                                 orderby ah.SubjectExpiryDate descending
                                                  select usm).FirstOrDefaultAsync();
 
-                    var message = $"Update on the admin side.\nStatus : {req.status}";
+                    var message = $"Status : {req.status}";
                     if (getSubscription != null)
-                        message = $"Update on the admin side.\nStatus : {req.status}\nRemarks: {message}";
+                        message = $"Status : {req.status}\nRemarks: {message}";
 
 
                     var res = await _dashboardRepository.UpdateRazorpayOrderStatus(order.OrderId, Convert.ToString(req.id), message, order.userId, "successful");
@@ -964,7 +965,7 @@ namespace LMSAPI.Controllers
                         obj.Type = "insert";
                         var subscriptionResult = await ActivateSubscriptionAsync(obj, ownerId, res.Amount, Convert.ToString(req.id));
 
-                        //await SendPurchaseEmailAsync(ownerId, res.PackageId, order.OrderId, Convert.ToString(req.id), res.Amount);
+                        await SendPurchaseEmailAsync(ownerId, res.PackageId, order.OrderId, Convert.ToString(req.id), res.Amount);
                     }
                     return Ok(new ApiResponse(true, "Payment verified successfully.", null, "200")); ;
                 }
