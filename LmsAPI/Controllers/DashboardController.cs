@@ -905,7 +905,33 @@ namespace LMSAPI.Controllers
 
             foreach (var req in payments.items)
             {
-                if (req.status == "authorized" || req.status == "captured")
+                var paymentId = DynText(req.id);
+                var paymentStatus = DynText(req.status);
+
+                // Razorpay reports refunds two different ways:
+                //   full    -> status becomes "refunded"
+                //   partial -> status STAYS "captured", amount_refunded > 0
+                // So the refund check has to run before the captured check below,
+                // or a partially refunded payment would be read as a fresh sale.
+                var amountRefundedPaise = DynNumber(req.amount_refunded);   // paise
+                var refundStatus = DynText(req.refund_status);              // null|partial|full
+
+                if (paymentStatus == "refunded" || amountRefundedPaise > 0)
+                {
+                    var refundMessage = await HandleRefundAsync(
+                        order, paymentId, paymentStatus, amountRefundedPaise, refundStatus);
+
+                    return Ok(new ApiResponse(true, refundMessage, new
+                    {
+                        orderId = order.OrderId,
+                        paymentId,
+                        paymentStatus,
+                        refundStatus,
+                        refundedAmount = amountRefundedPaise / 100m
+                    }, "200"));
+                }
+
+                if (paymentStatus == "authorized" || paymentStatus == "captured")
                 {
                     var getUserId = Convert.ToInt32(order.userId);
 
@@ -938,7 +964,7 @@ namespace LMSAPI.Controllers
                         obj.Type = "insert";
                         var subscriptionResult = await ActivateSubscriptionAsync(obj, ownerId, res.Amount, Convert.ToString(req.id));
 
-                        await SendPurchaseEmailAsync(ownerId, res.PackageId, order.OrderId, Convert.ToString(req.id), res.Amount);
+                        //await SendPurchaseEmailAsync(ownerId, res.PackageId, order.OrderId, Convert.ToString(req.id), res.Amount);
                     }
                     return Ok(new ApiResponse(true, "Payment verified successfully.", null, "200")); ;
                 }
@@ -958,6 +984,121 @@ namespace LMSAPI.Controllers
             return Ok(new ApiResponse(true, "Payment verified successfully.", null, "200"));
         }
 
+        #region refund
+        /// <summary>
+        /// Records a Razorpay refund and, for a full refund, withdraws the access the
+        /// payment bought. Idempotent: CheckOrderStatus is a poll, so the same refunded
+        /// payment arrives here repeatedly and must only be applied once.
+        /// </summary>
+        private async Task<string> HandleRefundAsync(OrderStatus order, string paymentId,
+            string paymentStatus, long amountRefundedPaise, string refundStatus)
+        {
+            // "full" when Razorpay says so, or when the payment itself is refunded.
+            var isFullRefund = string.Equals(refundStatus, "full", StringComparison.OrdinalIgnoreCase)
+                               || string.Equals(paymentStatus, "refunded", StringComparison.OrdinalIgnoreCase);
+
+            var orderRow = await _context.CreateOrders
+                .FirstOrDefaultAsync(x => x.OrderId == order.OrderId);
+
+            if (orderRow == null)
+            {
+                _logger.LogWarn($"Refund for unknown order {order.OrderId} (payment {paymentId}).");
+                return "Refund seen, but the order is not in this system.";
+            }
+
+            // The order row owns the truth about who paid - this endpoint is anonymous,
+            // so the caller-supplied userId is never trusted for the refund itself.
+            var ownerId = orderRow.CreatedBy ?? order.userId;
+
+            // Prefer the exact payment, then fall back to this owner's paid subscription
+            // for the package (orders written before payment_ref_no was recorded).
+            var subscription = await _context.TblUserSubscribeMasters
+                                   .FirstOrDefaultAsync(x => x.PaymentRefNo == paymentId)
+                               ?? await _context.TblUserSubscribeMasters
+                                   .Where(x => x.UserId == ownerId
+                                               && x.PackageId == orderRow.PackageId
+                                               && x.PaymentStatus == "success")
+                                   .OrderByDescending(x => x.CreatedOn)
+                                   .FirstOrDefaultAsync();
+
+            // Already applied? Say so and change nothing.
+            if (subscription?.RefundOn != null)
+                return "Refund was already recorded for this payment.";
+
+            var rupees = amountRefundedPaise / 100m;
+
+            if (subscription != null)
+            {
+                subscription.RefundOn = DateTime.Now;
+                subscription.RefundAmount = (int)Math.Round(rupees, MidpointRounding.AwayFromZero);
+                subscription.RefundBy = ownerId;
+
+                if (isFullRefund)
+                {
+                    // A partial refund leaves the sale standing; only a full one undoes it.
+                    subscription.PaymentStatus = "refunded";
+
+                    // Withdraw access. Rows are expired rather than deleted so the
+                    // entitlement history stays auditable.
+                    //
+                    // Dated to YESTERDAY on purpose: the live-subscription checks compare
+                    // on .Date, so an expiry of "today" would still read as active for the
+                    // rest of the day and leave the content reachable after a refund.
+                    var expireOn = DateTime.Now.Date.AddDays(-1);
+
+                    var entitlements = await _context.TblUserSubjectActivationHistories
+                        .Where(h => h.TusmId == subscription.UserSubscribeMasterId)
+                        .ToListAsync();
+
+                    foreach (var h in entitlements)
+                        h.SubjectExpiryDate = expireOn;
+
+                    _logger.LogInfo($"Refund {paymentId}: revoked {entitlements.Count} entitlement(s) "
+                                    + $"for user {ownerId}, package {orderRow.PackageId}.");
+                }
+            }
+            else
+            {
+                _logger.LogWarn($"Refund {paymentId} on order {order.OrderId}: no matching "
+                                + "subscription found, so only the order was marked.");
+            }
+
+            orderRow.Status = isFullRefund ? "refunded" : "partially_refunded";
+            if (string.IsNullOrWhiteSpace(orderRow.PaymentId))
+                orderRow.PaymentId = paymentId;
+            orderRow.UpdatedBy = (int?)ownerId;
+            orderRow.UpdatedDate = DateTime.Now;
+
+            await _context.SaveChangesAsync();
+
+            _logger.LogInfo($"Refund recorded. Order {order.OrderId}, payment {paymentId}, "
+                            + $"{(isFullRefund ? "full" : "partial")}, Rs {rupees}.");
+
+            return isFullRefund
+                ? $"Refund of Rs {rupees} recorded and access withdrawn."
+                : $"Partial refund of Rs {rupees} recorded; access is unchanged.";
+        }
+
+        /// <summary>Reads Razorpay's dynamic JSON without throwing on a missing field.</summary>
+        private static string DynText(dynamic value)
+        {
+            try { return value == null ? string.Empty : (Convert.ToString(value) ?? string.Empty); }
+            catch { return string.Empty; }
+        }
+
+        private static long DynNumber(dynamic value)
+        {
+            try
+            {
+                // Typed explicitly: the argument is dynamic, so the call binds at
+                // runtime and 'var' here would leave the out variable uninferable.
+                string text = DynText(value);
+                long parsed;
+                return long.TryParse(text, out parsed) ? parsed : 0L;
+            }
+            catch { return 0L; }
+        }
+        #endregion
 
         [Authorize]
         [HttpPost("ReadTimeHistory")]
