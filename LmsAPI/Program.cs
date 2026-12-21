@@ -20,7 +20,10 @@ using System.Threading.RateLimiting;
 var builder = WebApplication.CreateBuilder(args);
 
 // Add services to the container.
-builder.Services.AddControllers();
+// AddControllersAsServices registers the controllers themselves in DI, which is what
+// lets MeController take a DashboardController and reuse its CheckOrderStatus flow
+// instead of duplicating the payment logic.
+builder.Services.AddControllers().AddControllersAsServices();
 builder.Services.AddHttpClient();
 
 #region Add ratelimit 
